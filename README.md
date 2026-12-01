@@ -82,9 +82,19 @@ Freedom-outbound **без `redirect`**: пересылает на адрес н�
 3. дополнительные маршруты из `EXCLUDE_ROUTES` (если задан) исключаются так же — удобно для split tunneling (например, отдать какой-то сервис в обход прокси);
 4. остальное заворачивается в `tun0` через `0.0.0.0/1` + `128.0.0.0/1` (более специфичны, чем default — побеждают, не удаляя его).
 
-Логика **всё-или-ничего**: при любой проблеме (нет `tun0`, не удалось включить `ip_forward`, не резолвится хост) маршруты **не трогаются вообще** — SOCKS5 и reverse продолжают работать, а TUN просто остаётся неактивным. В логе будет `TUN routing active ...` при успехе либо `TUN transparent proxy inactive` при деградации. В строке `TUN routing active` видно `xray fwmark bypass: on|off` — `off` значит, что policy routing недоступен и работает только статическое исключение IP.
+Логика **всё-или-ничего**: пока настройка не прошла целиком, перехват в `tun0` не включается — SOCKS5 и reverse работают независимо от неё. Временные проблемы (ещё нет маршрута по умолчанию, DNS не резолвит сервер, `tun0` не создан) повторяются в фоне до успеха — в логе `TUN routing not ready yet; retry in Ns`. Постоянные (нет `ip`, не удалось включить `ip_forward`) отключают TUN — `TUN transparent proxy inactive`. При успехе в логе `TUN routing active ...`. В строке `TUN routing active` видно `xray fwmark bypass: on|off` — `off` значит, что policy routing недоступен и работает только статическое исключение IP.
 
 > **Требование:** контейнеру нужен `ip_forward=1` (форвардит трафик LAN в `tun0`). Контейнер выставляет его сам; на Mikrotik с обычными правами контейнера это проходит. Если среда запрещает запись в `/proc/sys` и значение осталось `0` — TUN не активируется (SOCKS/reverse не затрагиваются).
+
+## Старт без сети и перезапуск
+
+Контейнер не завершается из-за сети — при загрузке роутера он часто стартует раньше, чем поднимутся маршруты и DNS, а упавший контейнер RouterOS сам не перезапускает:
+
+- **подписка** (`SUB`/`RSUB`) не скачалась — повтор с паузой 2 → 4 → 8 → 16 → 30 с, дальше каждые 30 с: `Subscription not loaded: HTTP 000 (curl: (6) Could not resolve host ...); retry in Ns`;
+- **TUN** не настроился (нет маршрута/DNS) — повтор в фоне, SOCKS и reverse уже работают (см. выше);
+- **Xray** завершился сам — перезапуск с той же паузой, маршруты TUN восстанавливаются: `Xray exited (code N); restarting in Ns`.
+
+Фатальными остаются только ошибки в переменных окружения (нет `SUB`/`SRV`, неверный `REVERSE_SERVICES` или `SOCKS_PORT`) — повтор их не исправит. Остановка контейнера в любой момент корректная (код выхода 0).
 
 ## Сборка
 
@@ -128,12 +138,14 @@ docker save xray-mikrotik:arm64 > xray-mikrotik.tar
   interface=veth-xray \
   root-dir=disk1/xray \
   envlist=xray-env \
-  logging=yes
+  logging=yes \
+  start-on-boot=yes
 #   B) из локального .tar:
 # /container/add \
 #   file=disk1/xray-mikrotik.tar \
-#   interface=veth-xray root-dir=disk1/xray envlist=xray-env logging=yes
-# logging=yes выводит логи контейнера (entrypoint + Xray) в /log роутера
+#   interface=veth-xray root-dir=disk1/xray envlist=xray-env logging=yes start-on-boot=yes
+# logging=yes выводит логи контейнера (entrypoint + Xray) в /log роутера;
+# start-on-boot=yes — запуск при загрузке (сеть контейнер дождётся сам)
 
 # Маршрутизация трафика в контейнер (пример)
 /ip/route/add dst-address=0.0.0.0/0 gateway=172.17.0.2 routing-mark=via-xray

@@ -299,49 +299,74 @@ parse_vless_url() {
     fi
 }
 
-# Download subscription and extract server URL by index
-# Args: $1=sub_url $2=index
-get_server_from_sub() {
-    local sub_url="$1"
-    local idx="${2:-0}"
+# Retry pacing for everything that waits on the network: 2,4,8,16,30,30... seconds.
+RETRY_MAX_DELAY=30
+next_delay() {
+    local d=$(( $1 * 2 ))
+    [ "$d" -gt "$RETRY_MAX_DELAY" ] && d=$RETRY_MAX_DELAY
+    echo "$d"
+}
 
-    log_info "Downloading subscription from ${sub_url%%\?*} ..."
+# Sleep that a container stop can interrupt: a trapped TERM/INT is handled as soon
+# as it arrives, instead of after a plain foreground sleep would have finished.
+nap() {
+    sleep "$1" &
+    wait $! 2>/dev/null || true
+}
 
-    local tmp_file="/tmp/subscription.txt"
-    local http_code
-    http_code=$(curl -sL --max-time 60 --retry 3 --retry-delay 2 \
-        -w "%{http_code}" \
-        -o "$tmp_file" \
-        "$sub_url")
+# Pick the server URL at index $2 from a downloaded subscription file $1.
+# Sets SUB_LINE on success, SUB_ERR on failure.
+pick_sub_server() {
+    local sub_data decoded line
+    sub_data=$(cat "$1" 2>/dev/null)
+    [ -n "$sub_data" ] || { SUB_ERR="subscription is empty"; return 1; }
 
-    if [ "$http_code" != "200" ]; then
-        log_error "Failed to download subscription, HTTP code: $http_code"
-        [ -f "$tmp_file" ] && log_error "Response preview: $(head -c 200 "$tmp_file")"
-        die "Failed to download subscription"
-    fi
-
-    local sub_data
-    sub_data=$(cat "$tmp_file")
-    rm -f "$tmp_file"
-
-    [ -z "$sub_data" ] && die "Subscription is empty"
-
-    # Try base64 decode
-    local decoded
+    # Try base64 decode; if that doesn't look like a proxy URL, use the raw response
     decoded=$(printf '%s' "$sub_data" | base64 -d 2>/dev/null | tr -d '\r')
-
-    # If decoded doesn't look like a proxy URL, use raw response
     case "$decoded" in
         vless://*|vmess://*|trojan://*|ss://*|socks://*) ;;
         *) decoded="$sub_data" ;;
     esac
 
     # Get line by index, clean whitespace and newlines
-    local line
-    line=$(printf '%s' "$decoded" | sed -n "$((idx + 1))p" | tr -d ' \n\r\t')
+    line=$(printf '%s' "$decoded" | sed -n "$(($2 + 1))p" | tr -d ' \n\r\t')
+    [ -n "$line" ] || { SUB_ERR="no server at index $2"; return 1; }
+    SUB_LINE="$line"
+}
 
-    [ -z "$line" ] && die "No server found at index $idx in subscription"
-    printf '%s' "$line"
+# Download a subscription and pick the server URL at index $2 into SUB_LINE.
+# Retries forever with backoff instead of exiting: at router boot the container
+# often starts before the network/DNS is up, and RouterOS doesn't restart a
+# container that exited. Not run in $(...) so a container stop interrupts it.
+# Args: $1=sub_url $2=index
+fetch_sub_server() {
+    local sub_url="$1" idx="${2:-0}" attempt=0 delay=2 http_code reason
+    local tmp_file="/tmp/subscription.txt" code_file="/tmp/subscription.code" err_file="/tmp/subscription.err"
+    SUB_LINE=""
+    while :; do
+        attempt=$((attempt + 1))
+        log_info "Downloading subscription from ${sub_url%%\?*} (attempt $attempt) ..."
+        rm -f "$tmp_file" "$code_file" "$err_file"
+        curl -sSL --connect-timeout 10 --max-time 60 -w "%{http_code}" -o "$tmp_file" \
+            "$sub_url" >"$code_file" 2>"$err_file" &
+        wait $! 2>/dev/null || true
+        http_code=$(cat "$code_file" 2>/dev/null) || true
+
+        if [ "$http_code" = "200" ]; then
+            if pick_sub_server "$tmp_file" "$idx"; then
+                rm -f "$tmp_file" "$code_file" "$err_file"
+                return 0
+            fi
+            reason="$SUB_ERR"
+        else
+            reason="HTTP ${http_code:-000}"
+            [ -s "$err_file" ] && reason="$reason ($(head -n 1 "$err_file"))"
+            [ -s "$tmp_file" ] && reason="$reason, response: $(head -c 200 "$tmp_file" | tr '\n' ' ')"
+        fi
+        log_error "Subscription not loaded: $reason; retry in ${delay}s"
+        nap "$delay"
+        delay=$(next_delay "$delay")
+    done
 }
 
 # Parse one REVERSE_SERVICES entry into rsvc_* globals. Supported forms:
@@ -436,15 +461,18 @@ setup_mark_bypass() {
 #      (setup_mark_bypass), plus the server/portal/DNS IPs are excluded statically;
 #   2. pull the rest into tun0 via 0.0.0.0/1 + 128.0.0.0/1 (more specific than the
 #      default route, so they win without having to remove it).
+# Returns 1 on a transient failure (no default route / DNS / tun0 yet — worth a
+# retry; every step is idempotent and the capture routes come last) and 2 on a
+# permanent one (no 'ip', ip_forward can't be enabled).
 setup_tun_routing() {
-    command -v ip >/dev/null 2>&1 || { log_error "TUN routing: no 'ip' tool"; return 1; }
+    command -v ip >/dev/null 2>&1 || { log_error "TUN routing: no 'ip' tool"; return 2; }
 
     # transparent proxy forwards packets from the LAN interface into tun0; without
     # ip_forward=1 the captured packets would be silently dropped. Bail before adding
     # any route so we degrade to SOCKS-only instead of blackholing the LAN.
     { echo 1 > /proc/sys/net/ipv4/ip_forward; } 2>/dev/null || true
     [ "$(cat /proc/sys/net/ipv4/ip_forward 2>/dev/null)" = "1" ] \
-        || { log_error "TUN routing: ip_forward is not 1 (cannot forward LAN into tun0)"; return 1; }
+        || { log_error "TUN routing: ip_forward is not 1 (cannot forward LAN into tun0)"; return 2; }
 
     local def_gw def_if
     def_gw=$(ip route show default 2>/dev/null | awk '/^default/{print $3; exit}')
@@ -508,9 +536,79 @@ setup_tun_routing() {
     log_info "TUN routing active (0.0.0.0/1+128.0.0.0/1 -> tun0; xray fwmark bypass: ${mark_state}; bypass via ${def_if}: private ranges,${ips}${EXCLUDE_ROUTES:+, $EXCLUDE_ROUTES})"
 }
 
+# Run setup_tun_routing until it succeeds (meant for the background, next to a
+# running xray): at boot the default route / DNS may come up only later, and a
+# one-shot attempt would leave TUN off until a manual restart. Permanent failures
+# stop the loop. SOCKS/reverse don't depend on it and work meanwhile.
+tun_routing_loop() {
+    local delay=2 rc
+    while :; do
+        rc=0
+        setup_tun_routing || rc=$?
+        [ "$rc" -eq 0 ] && return 0
+        if [ "$rc" -eq 2 ]; then
+            log_error "TUN transparent proxy inactive (SOCKS/reverse unaffected)"
+            return 0
+        fi
+        log_error "TUN routing not ready yet; retry in ${delay}s (SOCKS/reverse unaffected)"
+        sleep "$delay"
+        delay=$(next_delay "$delay")
+    done
+}
+
+# TERM/INT handler while xray runs. Every command must succeed: under set -e a
+# failing kill (e.g. the TUN loop already finished) would abort the script here.
+stop_requested() {
+    STOPPING=1
+    [ -z "$TUN_PID" ] || kill "$TUN_PID" 2>/dev/null || true
+    [ -z "$XRAY_PID" ] || kill -TERM "$XRAY_PID" 2>/dev/null || true
+}
+
+# Run xray and keep it running: restart it with backoff if it ever exits on its
+# own (the backoff resets after a minute of uptime), re-applying TUN routing each
+# time since a new tun0 loses the old routes. A container stop (TERM/INT) is
+# forwarded to xray for a clean shutdown and ends the loop.
+run_xray() {
+    local delay=2 rc started
+    XRAY_PID=""
+    TUN_PID=""
+    STOPPING=0
+    trap stop_requested TERM INT
+    while :; do
+        log_info "Starting Xray-Core..."
+        started=$(date +%s)
+        /usr/local/bin/xray run -c "$CONFIG_FILE" &
+        XRAY_PID=$!
+        tun_routing_loop &
+        TUN_PID=$!
+
+        rc=0
+        wait "$XRAY_PID" || rc=$?
+        if [ "$STOPPING" = 1 ]; then
+            # the signal interrupted wait; let xray finish its clean shutdown
+            wait "$XRAY_PID" 2>/dev/null || true
+            log_info "Stopped"
+            return 0
+        fi
+        kill "$TUN_PID" 2>/dev/null || true
+        XRAY_PID=""
+        TUN_PID=""
+
+        [ $(( $(date +%s) - started )) -ge 60 ] && delay=2
+        log_error "Xray exited (code $rc); restarting in ${delay}s"
+        nap "$delay"
+        [ "$STOPPING" = 1 ] && return 0
+        delay=$(next_delay "$delay")
+    done
+}
+
 # =============================================================================
 # Validate environment
 # =============================================================================
+
+# Container stop while still waiting for the network (subscription retries):
+# nothing is running yet, just leave. Replaced once xray is started.
+trap 'log_info "Stop requested"; exit 0' TERM INT
 
 [ -z "$SUB" ] && [ -z "$SRV" ] && die "Either SUB or SRV must be set"
 
@@ -528,7 +626,8 @@ VPN_URL=""
 if [ -n "$SRV" ]; then
     VPN_URL=$(printf '%s' "$SRV" | tr -d ' \n\r\t')
 else
-    VPN_URL=$(get_server_from_sub "$SUB" "$SERVER_INDEX")
+    fetch_sub_server "$SUB" "$SERVER_INDEX"
+    VPN_URL="$SUB_LINE"
 fi
 
 log_info "VPN server: ${VPN_URL%%\?*}"
@@ -543,7 +642,8 @@ REVERSE_HOST=""
 if [ -n "$RSRV" ]; then
     REVERSE_URL=$(printf '%s' "$RSRV" | tr -d ' \n\r\t')
 elif [ -n "$RSUB" ]; then
-    REVERSE_URL=$(get_server_from_sub "$RSUB" "0")
+    fetch_sub_server "$RSUB" "0"
+    REVERSE_URL="$SUB_LINE"
 fi
 
 if [ -n "$REVERSE_URL" ]; then
@@ -815,11 +915,4 @@ log_info "Config written to $CONFIG_FILE"
 # Start Xray
 # =============================================================================
 
-log_info "Starting Xray-Core..."
-/usr/local/bin/xray run -c "$CONFIG_FILE" &
-XRAY_PID=$!
-# Forward container stop signals to xray for a clean shutdown (it now runs in the
-# background so we can set up TUN routing after it creates tun0).
-trap 'kill -TERM "$XRAY_PID" 2>/dev/null' TERM INT
-setup_tun_routing || log_error "TUN transparent proxy inactive (SOCKS/reverse unaffected)"
-wait "$XRAY_PID"
+run_xray
