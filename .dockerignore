@@ -1,6 +1,8 @@
 *.tar
 *.md
 build.sh
+update-xray.sh
+update-xray.ps1
 .git
 .gitignore
 .github

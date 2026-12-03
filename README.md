@@ -109,6 +109,30 @@ docker buildx build --platform linux/arm/v7 -t xray-mikrotik:armv7 .
 docker save xray-mikrotik:arm64 > xray-mikrotik.tar
 ```
 
+## Обновление ядра Xray
+
+Образ публикует CI (GitHub Actions): при пуше в `main` с изменённым `Dockerfile` собираются `linux/arm64` и `linux/amd64` и выкладываются в GHCR с тегами `<версия Xray>` и `latest`. Релиз на новом ядре делает скрипт `update-xray.sh` (Linux/macOS/Git Bash) или его аналог `update-xray.ps1` (PowerShell 7.2+, `pwsh`):
+
+```bash
+./update-xray.sh             # обновить до последней стабильной версии Xray
+./update-xray.sh --dry-run   # только проверить, ничего не меняя
+./update-xray.sh -v 26.11.9  # конкретная версия
+```
+
+```powershell
+.\update-xray.ps1                    # то же самое в PowerShell
+.\update-xray.ps1 -DryRun
+.\update-xray.ps1 -Version 26.11.9
+```
+
+1. Находит последний стабильный релиз Xray-core (или берёт `-v`) и сравнивает с `ARG XRAY_VERSION` — если уже актуально, выходит.
+2. Проверяет, что в релизе есть архивы под все собираемые архитектуры.
+3. Собирает образ локально (нужен запущенный Docker) и прогоняет `xray run -test` на конфигах всех форм `REVERSE_SERVICES`. Если новое ядро не принимает конфиг — останавливается, ничего не меняя.
+4. Обновляет версию в `Dockerfile`, `build.sh` и README, коммитит и после подтверждения пушит в `main`.
+5. Ждёт окончания сборки CI и печатает адрес опубликованного образа.
+
+Опции (bash / PowerShell): `-y` / `-Yes` — не спрашивать перед push, `--no-test` / `-NoTest` — без локальной проверки, `--no-wait` / `-NoWait` — не ждать CI. Запускать из `main` с чистым рабочим деревом. Переменная `GITHUB_TOKEN` (необязательно) снимает лимит GitHub API при ожидании CI. `xray run -test` проверяет только схему конфига — работу reverse/TUN на новом ядре стоит проверить на роутере.
+
 ## Запуск на Mikrotik
 
 ```mikrotik
