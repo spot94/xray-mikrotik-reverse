@@ -156,7 +156,7 @@ docker save xray-mikrotik:arm64 > xray-mikrotik.tar
 /container/envs/add name=xray-env key=SOCKS_PORT value="1080"
 
 # Добавить контейнер — источник образа согласно выбору выше:
-#   A) из GHCR (можно и :latest, и пин версии Xray, напр. :26.10.31):
+#   A) из GHCR (можно и :latest, и пин версии Xray, напр. :26.11.9):
 /container/add \
   remote-image=<owner>/xray-mikrotik:latest \
   interface=veth-xray \

@@ -1,6 +1,6 @@
 FROM alpine:3.19
 
-ARG XRAY_VERSION=v26.10.31
+ARG XRAY_VERSION=v26.11.9
 ARG TARGETPLATFORM
 
 RUN apk add --no-cache ca-certificates curl tzdata jq
